@@ -5,34 +5,19 @@
         return Object.fromEntries(new URL(window.location.href).searchParams);
     }
 
-    // Algonomy-owned domains; keep in sync with clientJSPreview/preview.js
-    var TRUSTED_DOMAINS = ['richrelevance.com', 'algorecs.com'];
+    // envType (the portal's environment) -> CDN folder; keep in sync with client.js constants
+    var FOLDER_BY_ENV_TYPE = {
+        production: 'dashboard',
+        staging: 'dashboard',
+        qa: 'qa-dashboard',
+        local: 'qa-dashboard'
+    };
 
-    function isTrustedHostname(hostname) {
-        hostname = String(hostname || '').toLowerCase();
-        return TRUSTED_DOMAINS.some(function (domain) {
-            return hostname === domain || hostname.endsWith('.' + domain);
-        });
-    }
-
-    /**
-     * externalStaticPath, e.g. "//cdn.richrelevance.com/dashboard".
-     * Returns the normalised "//host/path" (no trailing slash, query or hash), or null.
-     */
-    function getTrustedStaticPath(staticPath) {
-        if (typeof staticPath !== 'string' || !/^\/\/[^\/\\]/.test(staticPath)) {
-            return null;
-        }
-        try {
-            var url = new URL('https:' + staticPath);
-            if (url.username || url.password || !isTrustedHostname(url.hostname)) {
-                return null;
-            }
-            return '//' + url.host + url.pathname.replace(/\/+$/, '');
-        } catch (e) {
-            return null;
-        }
-    }
+    // client.js version -> CDN host, as in the portal's version picker; 2.0 and 1.x use richrelevance
+    var CDN_HOST_BY_VERSION = {
+        '2.1': 'cdn.algorecs.com'
+    };
+    var DEFAULT_CDN_HOST = 'cdn.richrelevance.com';
 
     var templateHelpers = {
         // Repeat element N times (backward compatible with enhanced features)
@@ -246,7 +231,7 @@
     }
 
     // Get URL parameters
-    let { pageType, externalStaticPath, clientJsFileVersion } = getURLParams();
+    let { envType = 'qa', pageType, clientJsFileVersion } = getURLParams();
 
     // Render the page template
     function renderTemplate() {
@@ -258,19 +243,30 @@
     renderTemplate();
 
     // This page is served from our CDN, and the CDN origin is trusted by preview.js, so
-    // only load client.js from an Algonomy host and a known version folder.
-    externalStaticPath = getTrustedStaticPath(externalStaticPath);
-    if (!externalStaticPath) {
-        console.error('Dummy preview not started: externalStaticPath is not an Algonomy URL');
+    // client.js is only loaded from a fixed CDN host and folder and a known version.
+    if (!Object.hasOwn(FOLDER_BY_ENV_TYPE, envType)) {
+        console.error('Dummy preview not started: envType is missing or not a known environment');
         return;
     }
     if (!/^(1\.x|\d+\.\d+)$/.test(clientJsFileVersion || '')) {
         console.error('Dummy preview not started: invalid clientJsFileVersion');
         return;
     }
+    const cdnHost = Object.hasOwn(CDN_HOST_BY_VERSION, clientJsFileVersion) ? CDN_HOST_BY_VERSION[clientJsFileVersion] : DEFAULT_CDN_HOST;
     const scriptURLPath = clientJsFileVersion === '1.x' ? `clientjs-dev/client.js` : `clientjs/${clientJsFileVersion}/client.js`;
 
-    var scriptUrl = `https:${externalStaticPath}/applications/${scriptURLPath}`;
+    // Placeholder page globals so client.js has an R3_COMMON to start from. preview.js merges
+    // the real values from the portal's handshake reply into this object.
+    window.R3_COMMON = {
+        //siteId: '1698', // RichRelevance Demo
+        apiKey: 'c4d3764d15a6cea7',
+        apiClientKey: "47ff0b7cdbd00114",
+        baseUrl: "https://recs.richrelevance.com/rrserver/",
+        userId: "1234",
+        sessionId: "5678",
+    };
+
+    var scriptUrl = `https://${cdnHost}/${FOLDER_BY_ENV_TYPE[envType]}/applications/${scriptURLPath}`;
     var scriptTag = document.createElement('script');
     scriptTag.src = scriptUrl;
     document.head.appendChild(scriptTag);
