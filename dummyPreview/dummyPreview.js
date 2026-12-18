@@ -19,6 +19,30 @@
     };
     var DEFAULT_CDN_HOST = 'cdn.richrelevance.com';
 
+    // Optional p13n.js (p13nJsFileVersion param) -> URL by environment; same envType groups as above.
+    // Without it, or if it fails to load, the R3 objects are plain placeholder objects.
+    var P13N_URL_BY_VERSION = {
+        '1.x': {
+            production: 'https://media.richrelevance.com/rrserver/js/1.2/p13n.js',
+            qa: 'https://media-qa.richrelevance.com/50141/rrserver/js/1.2/p13n.js'
+        },
+        '2.0': {
+            production: 'https://media.richrelevance.com/rrserver/js/2.0/p13n.js',
+            qa: 'https://media-qa.richrelevance.com/50141/rrserver/js/2.0/p13n.js'
+        },
+        '2.1': {
+            production: 'https://media.algorecs.com/rrserver/js/2.1/p13n.js',
+            qa: 'https://media-qa.algorecs.com/50141/rrserver/js/2.1/p13n.js'
+        }
+    };
+    var P13N_ENV_BY_ENV_TYPE = {
+        production: 'production',
+        staging: 'production',
+        qa: 'qa',
+        local: 'qa'
+    };
+    var P13N_LOAD_TIMEOUT_MS = 10000;
+
     var templateHelpers = {
         // Repeat element N times (backward compatible with enhanced features)
         repeat: function (element, count, idAttribute) {
@@ -225,17 +249,19 @@
     };
 
     // Get current page template based on pageType
-    function getPageTemplate(pageType) {
-        const tpl = Object.hasOwn(pageTemplates, pageType) && pageTemplates[pageType];
-        return typeof tpl === "function" ? tpl() : pageTemplates.item_page();
-    }
-
     // Get URL parameters
-    let { envType = 'qa', pageType, clientJsFileVersion } = getURLParams();
+    let { envType = 'qa', pageType, clientJsFileVersion, p13nJsFileVersion } = getURLParams();
+
+    // The page type actually rendered (unknown values fall back to the item page)
+    const renderedPageType = Object.hasOwn(pageTemplates, pageType) && typeof pageTemplates[pageType] === "function" ? pageType : 'item_page';
+
+    function getPageTemplate() {
+        return pageTemplates[renderedPageType]();
+    }
 
     // Render the page template
     function renderTemplate() {
-        var pageContent = getPageTemplate(pageType);
+        var pageContent = getPageTemplate();
         var mainContainer = $('#algonomy-dummy-preview-container');
         mainContainer.html(pageContent);
     };
@@ -255,19 +281,103 @@
     const cdnHost = Object.hasOwn(CDN_HOST_BY_VERSION, clientJsFileVersion) ? CDN_HOST_BY_VERSION[clientJsFileVersion] : DEFAULT_CDN_HOST;
     const scriptURLPath = clientJsFileVersion === '1.x' ? `clientjs-dev/client.js` : `clientjs/${clientJsFileVersion}/client.js`;
 
-    // Placeholder page globals so client.js has an R3_COMMON to start from. preview.js merges
-    // the real values from the portal's handshake reply into this object.
-    window.R3_COMMON = {
+    // Placeholder page values; preview.js merges the real ones from the portal's handshake reply
+    const PLACEHOLDER = {
         //siteId: '1698', // RichRelevance Demo
         apiKey: 'c4d3764d15a6cea7',
         apiClientKey: "47ff0b7cdbd00114",
         baseUrl: "https://recs.richrelevance.com/rrserver/",
         userId: "1234",
         sessionId: "5678",
+        placements: renderedPageType,
+        itemId: "dummy"
     };
 
-    var scriptUrl = `https://${cdnHost}/${FOLDER_BY_ENV_TYPE[envType]}/applications/${scriptURLPath}`;
-    var scriptTag = document.createElement('script');
-    scriptTag.src = scriptUrl;
-    document.head.appendChild(scriptTag);
+    // Resolves true once the script has run, false if it failed or timed out
+    function loadScript(src, timeoutMs) {
+        return new Promise(function (resolve) {
+            var timer;
+            var tag = document.createElement('script');
+            var done = function (loaded) {
+                clearTimeout(timer);
+                resolve(loaded);
+            };
+            tag.src = src;
+            tag.onload = function () { done(true); };
+            tag.onerror = function () { done(false); };
+            if (timeoutMs) {
+                timer = setTimeout(function () { done(false); }, timeoutMs);
+            }
+            document.head.appendChild(tag);
+        });
+    }
+
+    function getP13nUrl() {
+        if (!p13nJsFileVersion) {
+            return null;
+        }
+        if (!Object.hasOwn(P13N_URL_BY_VERSION, p13nJsFileVersion)) {
+            console.error('p13n.js not loaded: invalid p13nJsFileVersion');
+            return null;
+        }
+        return P13N_URL_BY_VERSION[p13nJsFileVersion][P13N_ENV_BY_ENV_TYPE[envType]];
+    }
+
+    // R3 objects as a p13n integration creates them (new r3_common() / new r3_item())
+    function createP13nObjects() {
+        var common = new window.r3_common();
+        common.setApiKey(PLACEHOLDER.apiKey);
+        common.setBaseUrl(PLACEHOLDER.baseUrl);
+        common.setUserId(PLACEHOLDER.userId);
+        common.setSessionId(PLACEHOLDER.sessionId);
+        common.addPlacementType(renderedPageType);
+        common.apiClientKey = PLACEHOLDER.apiClientKey; // no p13n setter
+        common.placements = PLACEHOLDER.placements;
+        window.R3_COMMON = common;
+
+        if (renderedPageType === 'item_page') {
+            var item = new window.r3_item();
+            item.setId(PLACEHOLDER.itemId);
+            window.R3_ITEM = item;
+        }
+    }
+
+    // Plain objects, as before p13n.js support
+    function createPlainObjects() {
+        window.R3_COMMON = {
+            apiKey: PLACEHOLDER.apiKey,
+            apiClientKey: PLACEHOLDER.apiClientKey,
+            baseUrl: PLACEHOLDER.baseUrl,
+            userId: PLACEHOLDER.userId,
+            sessionId: PLACEHOLDER.sessionId,
+            placements: PLACEHOLDER.placements
+        };
+    }
+
+    async function start() {
+        var p13nUrl = getP13nUrl();
+        var p13nLoaded = false;
+        if (p13nUrl) {
+            p13nLoaded = await loadScript(p13nUrl, P13N_LOAD_TIMEOUT_MS) &&
+                typeof window.r3_common === 'function' && typeof window.r3_item === 'function';
+            if (!p13nLoaded) {
+                console.error('p13n.js not loaded: ' + p13nUrl + '; using plain R3 objects');
+            }
+        }
+        try {
+            if (p13nLoaded) {
+                createP13nObjects();
+            } else {
+                createPlainObjects();
+            }
+        } catch (e) {
+            console.error('Could not create R3 objects with p13n.js; using plain R3 objects', e);
+            createPlainObjects();
+        }
+
+        // client.js starts only once the R3 objects exist
+        loadScript(`https://${cdnHost}/${FOLDER_BY_ENV_TYPE[envType]}/applications/${scriptURLPath}`);
+    }
+
+    start();
 })();
